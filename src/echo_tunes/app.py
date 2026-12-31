@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
+import subprocess
 import time
+import urllib.request
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -15,6 +18,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 
 from echo_tunes import __version__, tokens
+from echo_tunes.cache import BoundedTTLCache
 from echo_tunes.alexa.skill import Skill, SkillConfig
 from echo_tunes.alexa.verify import MAX_BODY_BYTES, AlexaVerifier, RequestRejected
 from echo_tunes.checks import TEST_SONG, run_checks, summary
@@ -35,6 +39,87 @@ log = logging.getLogger(__name__)
 
 BODY_READ_TIMEOUT = 10.0  # seconds to receive a whole /alexa request (Alexa sends it at once)
 LOG_EVERY = 10.0  # at most one "rejected" line per reason this often
+COVER_DEADLINE = 10.0  # total seconds for cover download + ffmpeg (thread cannot be cancelled)
+COVER_MAX_BYTES = 2_000_000  # a 480x360 thumbnail is tens of KB; cap runaway reads
+
+
+def _declared_too_large(declared: str | None, limit: int) -> bool:
+    """True if a Content-Length header is malformed or over ``limit``.
+
+    Digit length is capped before int(): a header with >4300 digits would
+    otherwise raise ValueError and turn a bad request into a 500.
+    """
+    if declared is None:
+        return False
+    text = declared.strip()
+    if not text.isascii() or not text.isdigit() or len(text) > 18:
+        return True
+    return int(text) > limit
+
+
+class _CoverCropError(RuntimeError):
+    """The thumbnail downloaded but could not be square-cropped."""
+
+
+def _make_cover(
+    video_id: str,
+    *,
+    opener=None,  # type: ignore[no-untyped-def]
+    runner=None,  # type: ignore[no-untyped-def]
+    deadline_seconds: float = COVER_DEADLINE,
+    max_bytes: int = COVER_MAX_BYTES,
+) -> tuple[bytes, bool]:
+    """Download the thumbnail and square-crop it; (bytes, cropped_ok).
+
+    Runs in a thread that cannot be cancelled, so it enforces its own
+    total deadline (download + ffmpeg share one budget, checked between
+    read chunks so a slow-drip upstream cannot stretch it) and caps how
+    many bytes it will read or return.
+    """
+    opener = opener or urllib.request.urlopen
+    runner = runner or subprocess.run
+    deadline = time.monotonic() + deadline_seconds
+    url = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+    with opener(url, timeout=min(4.0, max(0.1, deadline - time.monotonic()))) as resp:
+        headers = getattr(resp, "headers", None)
+        declared = headers.get("Content-Length") if headers is not None else None
+        if declared is not None and _declared_too_large(declared, max_bytes):
+            raise ValueError("cover thumbnail too large")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("cover download exceeded its deadline")
+            chunk = resp.read(min(64 * 1024, max_bytes + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("cover thumbnail too large")
+            chunks.append(chunk)
+    raw = b"".join(chunks)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.2:
+        # Never serve the raw 4:3 thumbnail: on the Echo Show it renders
+        # with bars and a giant blurred backdrop (the bug the square
+        # cover exists to fix). Fail instead; the endpoint negatively
+        # caches it so we don't retry ffmpeg on every play.
+        raise TimeoutError("cover crop exceeded its deadline")
+    try:
+        out = runner(
+            ["ffmpeg", "-v", "error", "-i", "pipe:0",
+             "-vf", "crop=min(iw\\,ih)*0.75:min(iw\\,ih)*0.75,scale=720:720",
+             "-f", "mjpeg", "pipe:1"],
+            input=raw, capture_output=True, timeout=min(6.0, remaining),
+        )
+    except subprocess.TimeoutExpired as exc:
+        # Transient (slow machine/upstream), not an unusable thumbnail:
+        # TimeoutError is not negatively cached by the endpoint, unlike
+        # _CoverCropError -- a hiccup must not hide the cover for 1 h.
+        raise TimeoutError("cover crop exceeded its deadline") from exc
+    if out.returncode == 0 and out.stdout and len(out.stdout) <= max_bytes:
+        return out.stdout, True
+    raise _CoverCropError("cover crop failed")
 
 
 class RateLimitedLog:
@@ -282,10 +367,100 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
         # Public: no version number (the private dashboard's /api/health has it).
         return {"status": "ok", "memory_mb": memory_mb()}
 
+
+    # Bounded LRU+TTL: evict the oldest cover only, never clear the whole
+    # cache at once (that made every cover re-download after the 201st).
+    _cover_cache: BoundedTTLCache[str, bytes] = BoundedTTLCache(200, ttl=86400)
+    _cover_bad: BoundedTTLCache[str, bool] = BoundedTTLCache(200, ttl=3600)
+    _cover_sem = asyncio.Semaphore(3)  # bound download+ffmpeg fan-out
+    _cover_inflight: dict[str, asyncio.Task] = {}  # dedupe concurrent same-cover work
+
+    @app.get("/cover/{video_id}.jpg")
+    async def cover(video_id: str) -> Response:
+        # Local patch: square-cropped cover (YouTube thumbs are 4:3 with bars).
+        if not re.fullmatch(r"[A-Za-z0-9_-]{6,20}", video_id):
+            return Response(status_code=404)
+        if _cover_bad.get(video_id):
+            return Response(status_code=404)
+        cached = _cover_cache.get(video_id)
+        if cached is not None:
+            return Response(cached, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+        import asyncio as _a
+        def _make() -> tuple[bytes, bool]:
+            return _make_cover(video_id)
+        async def _produce() -> tuple[int, bytes | None]:
+            try:
+                async with _a.timeout(3):
+                    await _cover_sem.acquire()
+            except TimeoutError:
+                return 503, None
+            # Total deadline for download+ffmpeg. A thread cannot be
+            # cancelled, so on timeout/cancellation the semaphore is released
+            # only when the thread actually finishes (callback), not here:
+            # releasing early would let orphaned threads/ffmpeg pile up past
+            # the limit the semaphore exists to enforce.
+            future = _a.ensure_future(_a.to_thread(_make))
+            defer_release = False
+            def _release_when_done(fut: _a.Future) -> None:
+                if not fut.cancelled():
+                    fut.exception()  # retrieve, so it isn't logged as unhandled
+                _cover_sem.release()
+            try:
+                data, cropped = await _a.wait_for(_a.shield(future), timeout=11)
+            except TimeoutError:
+                defer_release = True
+                future.add_done_callback(_release_when_done)
+                return 504, None
+            except _a.CancelledError:
+                defer_release = True
+                future.add_done_callback(_release_when_done)
+                raise
+            except Exception as exc:
+                if getattr(exc, "code", None) == 404:
+                    _cover_bad.set(video_id, True)
+                    return 404, None
+                if isinstance(exc, _CoverCropError) or isinstance(exc, ValueError) \
+                        or getattr(exc, "code", None) in (403, 410) \
+                        or (isinstance(getattr(exc, "code", None), int)
+                            and 500 <= exc.code < 600):
+                    # Deterministic failure (crop impossible, thumbnail
+                    # too large, ytimg 403/410/5xx): negatively cache
+                    # (1 h) instead of re-downloading on every play,
+                    # and never fall back to serving the raw bytes.
+                    # Timeout/network hiccups stay uncached (above).
+                    _cover_bad.set(video_id, True)
+                return 502, None
+            finally:
+                if not defer_release:
+                    _cover_sem.release()
+            if not cropped:
+                # Defensive: _make_cover raises on crop failure now, but
+                # a raw thumbnail must never be served as the cover.
+                _cover_bad.set(video_id, True)
+                return 502, None
+            _cover_cache.set(video_id, data)
+            return 200, data
+        task = _cover_inflight.get(video_id)
+        if task is not None and task.done():
+            # Finished but its cleanup callback hasn't run yet: don't hand a
+            # new request the stale result (possibly a transient 502/503).
+            _cover_inflight.pop(video_id, None)
+            task = None
+        if task is None:
+            task = _a.ensure_future(_produce())
+            _cover_inflight[video_id] = task
+            task.add_done_callback(
+                lambda _t, v=video_id: _cover_inflight.pop(v, None)
+                if _cover_inflight.get(v) is _t else None)
+        status, data = await _a.shield(task)
+        if data is None:
+            return Response(status_code=status)
+        return Response(data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
     @app.post("/alexa")
     async def alexa(request: Request) -> Response:
         declared = request.headers.get("content-length")
-        if declared is not None and (not declared.isdigit() or int(declared) > MAX_BODY_BYTES):
+        if _declared_too_large(declared, MAX_BODY_BYTES):
             return refuse("too_large", "request too large")
         # Read in pieces and stop at the limit: a chunked request has no Content-Length,
         # and the header can't be trusted anyway. And within a time limit: a client sending

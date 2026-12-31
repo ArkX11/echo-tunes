@@ -1,3 +1,8 @@
+> **Fork pt-BR com IA:** este repositório é um fork não oficial com modelo
+> de interação em português brasileiro e interpretação por IA gratuita
+> (Groq/Gemini). Veja [docs/PT_BR.md](docs/PT_BR.md). O projeto original é
+> [denzilrdz/echo-tunes](https://github.com/denzilrdz/echo-tunes).
+
 <div align="center">
 
 # echo-tunes
